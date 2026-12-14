@@ -205,6 +205,22 @@ function yummy_send_web_push($title, $body, $url = '') {
 	$private = yummy_contact_vapid_private();
 	if (!$public || !$private) return;
 
+	// Another plugin may have loaded an older guzzlehttp/psr7 first (PHP keeps
+	// the first copy of a class). Guzzle then crashes while building any HTTP
+	// error, so skip push and say exactly which copy is in the way.
+	if (!method_exists('GuzzleHttp\\Psr7\\Utils', 'redactUserInfo')) {
+		$file = '';
+		try {
+			$file = (new ReflectionClass('GuzzleHttp\\Psr7\\Utils'))->getFileName();
+		} catch (Throwable $e) {
+		}
+		yummy_contact_alert_failure(
+			'Web push',
+			'Skipped: an older guzzlehttp/psr7 loaded by another plugin lacks redactUserInfo(): ' . $file
+		);
+		return;
+	}
+
 	$webPush = yummy_contact_new_web_push([
 		'VAPID' => [
 			'subject' => 'mailto:' . yummy_contact_notification_email(),
