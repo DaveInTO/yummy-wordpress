@@ -64,9 +64,22 @@ register_activation_hook(__FILE__, 'yummy_contact_install');
 add_action('plugins_loaded', 'yummy_contact_maybe_upgrade');
 
 function yummy_contact_maybe_upgrade() {
-	if (get_option('yummy_contact_db_version') !== YUMMY_CONTACT_DB_VERSION) {
-		yummy_contact_install();
+	if (get_option('yummy_contact_db_version') === YUMMY_CONTACT_DB_VERSION) return;
+
+	// The schema upgrade must never take a page down (it runs on whichever request comes first after a
+	// deploy): one request at a time, and any failure is logged instead of fatal. add_option() is atomic,
+	// so only one concurrent request gets the lock; a lock older than two minutes is treated as stale.
+	if (!add_option('yummy_contact_upgrade_lock', time(), '', 'no')) {
+		if ((int) get_option('yummy_contact_upgrade_lock') > time() - 120) return;
+		update_option('yummy_contact_upgrade_lock', time());
 	}
+
+	try {
+		yummy_contact_install();
+	} catch (\Throwable $e) {
+		error_log('Yummy contact: schema upgrade failed, will retry: ' . $e->getMessage());
+	}
+	delete_option('yummy_contact_upgrade_lock');
 }
 
 function yummy_contact_install() {

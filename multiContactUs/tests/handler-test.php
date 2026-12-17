@@ -50,6 +50,8 @@ function update_option($k, $v) { $GLOBALS['t']['options'][$k] = $v; return true;
 function get_bloginfo($k) { return 'admin@yummycatering.ca'; }
 function get_transient($k) { return $GLOBALS['t']['transients'][$k] ?? false; }
 function set_transient($k, $v, $e) { $GLOBALS['t']['transients'][$k] = $v; return true; }
+function add_option($k, $v, $d = '', $a = 'yes') { if (array_key_exists($k, $GLOBALS['t']['options'])) return false; $GLOBALS['t']['options'][$k] = $v; return true; }
+function delete_option($k) { unset($GLOBALS['t']['options'][$k]); return true; }
 function delete_transient($k) { unset($GLOBALS['t']['transients'][$k]); return true; }
 function sanitize_text_field($s) { return trim(preg_replace('/[\r\n\t ]+/', ' ', strip_tags((string) $s))); }
 function sanitize_file_name($s) { return preg_replace('/[^A-Za-z0-9._-]/', '-', (string) $s); }
@@ -267,6 +269,30 @@ check('purge removes only rows older than the retention', yummy_contact_log_purg
 $GLOBALS['t']['options']['yummy_contact_log_days'] = 0;
 check('retention 0 keeps everything', yummy_contact_log_purge() === 0 && count($GLOBALS['wpdb']->rows) === 1);
 check('a log id of 0 never errors', (function () { yummy_contact_log_update(0, ['sms_status' => 'sent']); return true; })());
+
+echo "schema upgrade safety\n";
+@mkdir(ABSPATH . 'wp-admin/includes', 0777, true);
+$upgrade = ABSPATH . 'wp-admin/includes/upgrade.php';
+file_put_contents($upgrade, "<?php\nfunction dbDelta(\$sql) { if (!empty(\$GLOBALS['dbdelta_throw'])) throw new TypeError('mysqli_num_fields(): Argument #1 must be of type mysqli_result'); \$GLOBALS['dbdelta_calls'][] = \$sql; return []; }\n");
+reset_state(); $GLOBALS['dbdelta_calls'] = []; $GLOBALS['dbdelta_throw'] = true;
+$threw = false;
+try { yummy_contact_maybe_upgrade(); } catch (\Throwable $e) { $threw = true; }
+check('a failing schema upgrade does not throw', !$threw);
+check('a failed upgrade is retried (version not saved) and releases its lock', get_option('yummy_contact_db_version') !== YUMMY_CONTACT_DB_VERSION && get_option('yummy_contact_upgrade_lock', null) === null);
+$GLOBALS['dbdelta_throw'] = false;
+yummy_contact_maybe_upgrade();
+check('upgrade creates both tables and saves the version', count($GLOBALS['dbdelta_calls']) === 2 && get_option('yummy_contact_db_version') === YUMMY_CONTACT_DB_VERSION);
+$GLOBALS['dbdelta_calls'] = [];
+yummy_contact_maybe_upgrade();
+check('nothing runs once the version is current', $GLOBALS['dbdelta_calls'] === []);
+reset_state(); $GLOBALS['dbdelta_calls'] = [];
+$GLOBALS['t']['options']['yummy_contact_upgrade_lock'] = time(); // another request is upgrading right now
+yummy_contact_maybe_upgrade();
+check('a concurrent upgrade is skipped while the lock is fresh', $GLOBALS['dbdelta_calls'] === []);
+$GLOBALS['t']['options']['yummy_contact_upgrade_lock'] = time() - 600; // stale lock from a crashed request
+yummy_contact_maybe_upgrade();
+check('a stale lock is taken over', count($GLOBALS['dbdelta_calls']) === 2);
+@unlink($upgrade);
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail ? 1 : 0);
