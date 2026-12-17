@@ -73,6 +73,21 @@ class Req {
 	function get_body_params() { return $this->body; }
 }
 
+// In-memory stand-in for $wpdb: only what the message log uses.
+class FakeWpdb {
+	public $prefix = 'wp_', $insert_id = 0, $rows = [];
+	function get_charset_collate() { return 'DEFAULT CHARSET=utf8mb4'; }
+	function insert($table, $row) { $this->insert_id = count($this->rows) + 1; $this->rows[$this->insert_id] = ['id' => $this->insert_id] + $row; return 1; }
+	function update($table, $row, $where) { $id = $where['id']; if (!isset($this->rows[$id])) return false; $this->rows[$id] = $row + $this->rows[$id]; return 1; }
+	function prepare($sql, ...$args) { foreach ($args as $a) { $sql = preg_replace('/%[sd]/', is_int($a) ? (string) $a : "'" . $a . "'", $sql, 1); } return $sql; }
+	function query($sql) {
+		if (!preg_match("/created < '([^']+)'/", $sql, $m)) return 0;
+		$n = 0; foreach ($this->rows as $id => $r) { if ($r['created'] < $m[1]) { unset($this->rows[$id]); $n++; } }
+		return $n;
+	}
+}
+$GLOBALS['wpdb'] = new FakeWpdb();
+
 require dirname(__DIR__) . '/php/contact-us.php';
 
 function reset_state() {
@@ -209,6 +224,49 @@ check('no token -> goes to the normal admin address', $GLOBALS['t']['mail'][0]['
 reset_state(); $GLOBALS['t']['options']['yummy_contact_test_token'] = '';
 yummy_contact_handle_form(new Req(payload(['message' => '#dave-test'])));
 check('empty token setting disables test mode', $GLOBALS['t']['mail'][0]['to'] === 'admin@yummycatering.ca');
+
+echo "message log\n";
+function last_log() { $r = $GLOBALS['wpdb']->rows; return $r ? end($r) : null; }
+reset_state(); $GLOBALS['wpdb']->rows = [];
+yummy_contact_handle_form(new Req(payload()));
+run_shutdown();
+$row = last_log();
+check('submission is logged', $row !== null && $row['form_type'] === 'Childcare & Schools' && $row['sender_email'] === 'dave@example.com' && $row['sender_name'] === 'Dave');
+check('log: email and copy marked sent', $row['email_status'] === 'sent' && $row['copy_status'] === 'sent');
+check('log: SMS marked sent with a masked number', $row['sms_status'] === 'sent' && strpos($row['sms_detail'], '6474007782') === false && substr($row['sms_detail'], -4) === '7782');
+check('log: web push recorded as skipped (not installed here)', $row['push_status'] === 'skipped');
+check('log: fields keep their labels', strpos($row['fields'], 'Centre Street Address') !== false && strpos($row['fields'], '1 Test St') !== false);
+check('log: formType/_labels not stored as fields', strpos($row['fields'], '_labels') === false);
+check('log: not flagged as a test', (int) $row['is_test'] === 0);
+
+reset_state(); $GLOBALS['wpdb']->rows = []; $GLOBALS['t']['mail_ok'] = false;
+yummy_contact_handle_form(new Req(payload(['message' => 'mail down'])));
+$row = last_log();
+check('log: failed email is recorded with a reason', $row !== null && $row['email_status'] === 'failed' && $row['email_error'] !== '' && $row['copy_status'] === 'skipped');
+check('log: failed email -> SMS and push marked skipped', $row['sms_status'] === 'skipped' && $row['push_status'] === 'skipped');
+
+reset_state(); $GLOBALS['wpdb']->rows = []; \Aws\Sns\SnsClient::$fail = true;
+yummy_contact_handle_form(new Req(payload(['message' => 'sms down'])));
+run_shutdown();
+$row = last_log();
+check('log: SMS failure is recorded with the error', $row['sms_status'] === 'failed' && strpos($row['sms_detail'], 'AuthorizationError') !== false && $row['email_status'] === 'sent');
+
+reset_state(); $GLOBALS['wpdb']->rows = [];
+yummy_contact_handle_form(new Req(payload(['message' => 'x #dave-test'])));
+run_shutdown();
+$row = last_log();
+check('log: test submissions are flagged, copy and push skipped', (int) $row['is_test'] === 1 && $row['copy_status'] === 'skipped' && $row['push_status'] === 'skipped' && $row['push_detail'] === 'test mode');
+
+$GLOBALS['wpdb']->rows = [
+	1 => ['id' => 1, 'created' => gmdate('Y-m-d H:i:s', time() - 100 * 86400)],
+	2 => ['id' => 2, 'created' => gmdate('Y-m-d H:i:s', time() - 10 * 86400)],
+];
+reset_state();
+check('retention defaults to 90 days', yummy_contact_log_days() === 90);
+check('purge removes only rows older than the retention', yummy_contact_log_purge() === 1 && array_keys($GLOBALS['wpdb']->rows) === [2]);
+$GLOBALS['t']['options']['yummy_contact_log_days'] = 0;
+check('retention 0 keeps everything', yummy_contact_log_purge() === 0 && count($GLOBALS['wpdb']->rows) === 1);
+check('a log id of 0 never errors', (function () { yummy_contact_log_update(0, ['sms_status' => 'sent']); return true; })());
 
 echo "\n$pass passed, $fail failed\n";
 exit($fail ? 1 : 0);

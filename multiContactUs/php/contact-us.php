@@ -10,13 +10,15 @@ defined('ABSPATH') || exit;
 
 use Aws\Sns\SnsClient;
 
-define('YUMMY_CONTACT_DB_VERSION', '2');
+define('YUMMY_CONTACT_DB_VERSION', '3');
 
 // Submission limits (public endpoint)
 define('YUMMY_CONTACT_RATE_LIMIT', 10);          // attempts per IP per window
 define('YUMMY_CONTACT_RATE_WINDOW', 10 * MINUTE_IN_SECONDS);
 define('YUMMY_CONTACT_MAX_FILES', 5);
 define('YUMMY_CONTACT_MAX_BYTES', 10 * 1024 * 1024); // total attachment size
+
+require_once __DIR__ . '/includes/message-log.php';
 
 /* ------------------------------------------------------------------
  * Dependencies (composer vendor/ may be absent on a broken deploy:
@@ -87,6 +89,8 @@ function yummy_contact_install() {
 
 	require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 	dbDelta($sql);
+	dbDelta(yummy_contact_log_schema());
+	yummy_contact_log_schedule();
 	update_option('yummy_contact_db_version', YUMMY_CONTACT_DB_VERSION);
 }
 
@@ -131,6 +135,11 @@ function yummy_contact_vapid_private() {
 function yummy_contact_notification_email() {
 	return get_option('yummy_contact_email', get_bloginfo('admin_email'));
 }
+
+// Keep the reason of the last wp_mail failure so the message log can show it.
+add_action('wp_mail_failed', function ($error) {
+	$GLOBALS['yummy_last_mail_error'] = (is_object($error) && method_exists($error, 'get_error_message')) ? $error->get_error_message() : 'wp_mail failed';
+});
 
 /* ------------------------------------------------------------------
  * REST endpoint
@@ -223,15 +232,15 @@ function yummy_contact_new_web_push(array $auth, array $options = [], $timeout =
 function yummy_send_web_push($title, $body, $url = '') {
 	global $wpdb;
 
-	if (!yummy_contact_push_available()) return;
+	if (!yummy_contact_push_available()) return ['status' => 'skipped', 'detail' => 'web push is not installed'];
 
 	$table = $wpdb->prefix . 'yummy_push_subscriptions';
 	$subs = $wpdb->get_results("SELECT * FROM $table");
-	if (!$subs) return;
+	if (!$subs) return ['status' => 'skipped', 'detail' => 'no devices subscribed'];
 
 	$public  = get_option('yummy_vapid_public');
 	$private = yummy_contact_vapid_private();
-	if (!$public || !$private) return;
+	if (!$public || !$private) return ['status' => 'skipped', 'detail' => 'VAPID keys are not set'];
 
 	// Another plugin may have loaded an older guzzlehttp/psr7 first (PHP keeps
 	// the first copy of a class). Guzzle then crashes while building any HTTP
@@ -243,11 +252,9 @@ function yummy_send_web_push($title, $body, $url = '') {
 			$file = (new ReflectionClass($psr7Utils))->getFileName();
 		} catch (Throwable $e) {
 		}
-		yummy_contact_alert_failure(
-			'Web push',
-			'Skipped: an older guzzlehttp/psr7 loaded by another plugin lacks redactUserInfo(): ' . $file
-		);
-		return;
+		$msg = 'Skipped: an older guzzlehttp/psr7 loaded by another plugin lacks redactUserInfo(): ' . $file;
+		yummy_contact_alert_failure('Web push', $msg);
+		return ['status' => 'failed', 'detail' => $msg];
 	}
 
 	$webPush = yummy_contact_new_web_push([
@@ -270,16 +277,30 @@ function yummy_send_web_push($title, $body, $url = '') {
 		);
 	}
 
+	$delivered = 0;
+	$failed = 0;
+	$expired = 0;
+	$first_error = '';
 	foreach ($webPush->flush() as $report) {
-		if ($report->isSuccess()) continue;
+		if ($report->isSuccess()) {
+			$delivered++;
+			continue;
+		}
 
 		if ($report->isSubscriptionExpired()) {
 			// Gone (404/410): stop retrying dead devices on every submission
 			$wpdb->delete($table, ['endpoint' => $report->getEndpoint()], ['%s']);
+			$expired++;
 		} else {
-			yummy_contact_alert_failure('Web push', (string) $report->getReason());
+			$failed++;
+			$reason = (string) $report->getReason();
+			if ($first_error === '') $first_error = $reason;
+			yummy_contact_alert_failure('Web push', $reason);
 		}
 	}
+
+	if ($failed) return ['status' => 'failed', 'detail' => $first_error];
+	return ['status' => 'sent', 'detail' => $delivered . ' device(s)' . ($expired ? ", $expired expired removed" : '')];
 }
 
 /**
@@ -334,39 +355,53 @@ function yummy_contact_alert_failure($what, $detail) {
 }
 
 /** Best-effort extras (web push + SMS). Runs after the visitor already has their response. */
-function yummy_contact_notify($formType, $email, $admin_phone, $push = true) {
+function yummy_contact_notify($formType, $email, $admin_phone, $push = true, $log_id = 0) {
 	$headline = "{$formType} Form Submission from {$email}";
 
+	$push_result = ['status' => 'skipped', 'detail' => $push ? '' : 'test mode'];
 	try {
-		if ($push) yummy_send_web_push($headline, 'A new contact form submission was received', admin_url('admin.php'));
+		if ($push) {
+			$push_result = yummy_send_web_push($headline, 'A new contact form submission was received', admin_url('admin.php'));
+		}
 	} catch (\Throwable $e) {
 		yummy_contact_alert_failure('Web push', $e->getMessage());
+		$push_result = ['status' => 'failed', 'detail' => $e->getMessage()];
 	}
 
-	if (!yummy_contact_sns_available() || !$admin_phone) return;
-
-	try {
-		$sns = new SnsClient([
-			'version' => 'latest',
-			'region'  => 'ca-central-1',
-			'credentials' => [
-				'key'    => defined('AWS_ACCESS_KEY_ID') ? AWS_ACCESS_KEY_ID : '',
-				'secret' => defined('AWS_SECRET_ACCESS_KEY') ? AWS_SECRET_ACCESS_KEY : '',
-			],
-		]);
-		// SMS type/sender are sent per message: the account-level SetSMSAttributes call needed an
-		// extra IAM permission (sns:SetSMSAttributes) and ran on every submission.
-		$sns->publish([
-			'PhoneNumber' => '+' . preg_replace('/\D/', '', $admin_phone),
-			'Message'  => $headline,
-			'MessageAttributes' => [
-				'AWS.SNS.SMS.SMSType'  => ['DataType' => 'String', 'StringValue' => 'Transactional'],
-				'AWS.SNS.SMS.SenderID' => ['DataType' => 'String', 'StringValue' => 'YCatering'],
-			],
-		]);
-	} catch (\Throwable $e) {
-		yummy_contact_alert_failure('SMS', $e->getMessage());
+	$sms_result = ['status' => 'skipped', 'detail' => !$admin_phone ? 'no phone number set' : 'SMS is not installed'];
+	if (yummy_contact_sns_available() && $admin_phone) {
+		try {
+			$sns = new SnsClient([
+				'version' => 'latest',
+				'region'  => 'ca-central-1',
+				'credentials' => [
+					'key'    => defined('AWS_ACCESS_KEY_ID') ? AWS_ACCESS_KEY_ID : '',
+					'secret' => defined('AWS_SECRET_ACCESS_KEY') ? AWS_SECRET_ACCESS_KEY : '',
+				],
+			]);
+			// SMS type/sender are sent per message: the account-level SetSMSAttributes call needed an
+			// extra IAM permission (sns:SetSMSAttributes) and ran on every submission.
+			$sns->publish([
+				'PhoneNumber' => '+' . preg_replace('/\D/', '', $admin_phone),
+				'Message'  => $headline,
+				'MessageAttributes' => [
+					'AWS.SNS.SMS.SMSType'  => ['DataType' => 'String', 'StringValue' => 'Transactional'],
+					'AWS.SNS.SMS.SenderID' => ['DataType' => 'String', 'StringValue' => 'YCatering'],
+				],
+			]);
+			$sms_result = ['status' => 'sent', 'detail' => 'to ' . preg_replace('/\d(?=\d{4})/', '*', preg_replace('/\D/', '', $admin_phone))];
+		} catch (\Throwable $e) {
+			yummy_contact_alert_failure('SMS', $e->getMessage());
+			$sms_result = ['status' => 'failed', 'detail' => $e->getMessage()];
+		}
 	}
+
+	yummy_contact_log_update($log_id, [
+		'push_status' => $push_result['status'],
+		'push_detail' => $push_result['detail'],
+		'sms_status'  => $sms_result['status'],
+		'sms_detail'  => $sms_result['detail'],
+	]);
 }
 
 function yummy_contact_client_ip() {
@@ -570,9 +605,11 @@ function yummy_contact_handle_form($request) {
 			. '</td></tr>';
 	}
 
+	$fields = [];
 	foreach ($clean as $key => $value) {
 		if ($key === 'subject' || $key === 'formType') continue; // subject is the email subject
 		if ($value === '' || $value === []) continue; // skip fields the user left blank
+		$fields[] = [(string) ($labels[$key] ?? $key), is_array($value) ? implode(', ', $value) : (string) $value];
 		$body .= '<tr>';
 		$body .= '<td style="padding:8px; font-weight:bold; border:1px solid #eee; background:#f9f9f9;">' . esc_html($labels[$key] ?? $key) . '</td>';
 		$body .= '<td style="padding:8px; border:1px solid #eee;">' . esc_html(is_array($value) ? implode(', ', $value) : $value) . '</td>';
@@ -595,13 +632,30 @@ function yummy_contact_handle_form($request) {
 	$headers = ['Content-Type: text/html; charset=UTF-8', 'Reply-To: ' . $email];
 
 	// The email is what matters: if it can't be sent, tell the visitor so they can retry.
+	$sender_name = (string) ($clean['contactName'] ?? $clean['name'] ?? '');
+	$log_id = yummy_contact_log_create([
+		'form_type'    => $formType,
+		'sender_name'  => $sender_name,
+		'sender_email' => $email,
+		'is_test'      => $is_test,
+		'fields'       => $fields,
+	]);
+
+	$GLOBALS['yummy_last_mail_error'] = '';
 	$sent = wp_mail($admin_email, $subject, $body, $headers, $attachments);
 
 	// Optional extra copy. Unset = the original developer address; save it empty in settings to stop.
 	$copy = $is_test ? '' : get_option('yummy_contact_copy_email', 'daveminogue@yahoo.com');
+	$copy_status = 'skipped';
 	if ($sent && $copy && is_email($copy)) {
-		wp_mail($copy, $subject, $body, $headers, $attachments);
+		$copy_status = wp_mail($copy, $subject, $body, $headers, $attachments) ? 'sent' : 'failed';
 	}
+
+	yummy_contact_log_update($log_id, [
+		'email_status' => $sent ? 'sent' : 'failed',
+		'email_error'  => $sent ? '' : ($GLOBALS['yummy_last_mail_error'] ?: 'wp_mail returned false'),
+		'copy_status'  => $copy_status,
+	] + ($sent ? [] : ['sms_status' => 'skipped', 'sms_detail' => 'email failed', 'push_status' => 'skipped', 'push_detail' => 'email failed']));
 
 	yummy_contact_cleanup_files($attachments);
 
@@ -618,11 +672,11 @@ function yummy_contact_handle_form($request) {
 	// Push + SMS are best-effort extras: run them after the response has gone out so the
 	// visitor never waits on (or sees errors from) third-party services.
 	$push = !$is_test; // push reaches every subscribed device, so not in test mode
-	add_action('shutdown', function () use ($formType, $email, $admin_phone, $push) {
+	add_action('shutdown', function () use ($formType, $email, $admin_phone, $push, $log_id) {
 		if (function_exists('fastcgi_finish_request')) {
 			fastcgi_finish_request();
 		}
-		yummy_contact_notify($formType, $email, $admin_phone, $push);
+		yummy_contact_notify($formType, $email, $admin_phone, $push, $log_id);
 	}, 100);
 
 	return rest_ensure_response(['success' => true]);
@@ -676,6 +730,7 @@ add_action('admin_init', function() {
 	register_setting('yummy_contact_settings_group', 'yummy_contact_phone', ['sanitize_callback' => function ($v) {
 		return preg_replace('/\D/', '', (string) $v);
 	}]);
+	register_setting('yummy_contact_settings_group', 'yummy_contact_log_days', ['sanitize_callback' => 'absint']);
 	register_setting('yummy_contact_settings_group', 'yummy_vapid_public', ['sanitize_callback' => 'sanitize_text_field']);
 	// Blank = keep the stored key (the key is never printed back into the page)
 	register_setting('yummy_contact_settings_group', 'yummy_vapid_private', ['sanitize_callback' => function ($v) {
@@ -722,6 +777,17 @@ add_action('admin_init', function() {
 			$value = esc_attr(get_option('yummy_contact_phone', ''));
 			echo '<input type="text" name="yummy_contact_phone" value="' . $value . '" class="regular-text" />';
 			echo '<p class="description">Digits only, with country code (for example 16474007782).</p>';
+		},
+		'yummy_contact_settings',
+		'yummy_contact_main_section'
+	);
+
+	add_settings_field(
+		'yummy_contact_log_days_field',
+		'Keep Messages For (days)',
+		function() {
+			echo '<input type="number" min="0" name="yummy_contact_log_days" value="' . esc_attr(yummy_contact_log_days()) . '" class="small-text" />';
+			echo '<p class="description">How long submissions stay on the Contact Messages page before they are deleted automatically. 0 = keep until deleted by hand.</p>';
 		},
 		'yummy_contact_settings',
 		'yummy_contact_main_section'
