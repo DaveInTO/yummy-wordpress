@@ -49,12 +49,37 @@ jobs:
           cache: npm
           cache-dependency-path: multiContactUs/js/package-lock.json
 
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: composer
+
+      # web-push, Guzzle and psr7 are copied into vendor-prefixed/ under the Yummy\Vendor\ namespace so another
+      # plugin's older copy (e.g. themeisle-companion's psr7) can't be loaded in their place. The server's
+      # vendor/ is untouched; only vendor-prefixed/ is uploaded. A bad build stops here, before any upload.
+      - name: Build the prefixed vendor libraries
+        working-directory: multiContactUs/php
+        run: |
+          set -euo pipefail
+          composer install --no-dev --prefer-dist --no-progress --no-interaction
+          curl -fsSL -o /tmp/strauss.phar https://github.com/BrianHenryIE/strauss/releases/latest/download/strauss.phar
+          php /tmp/strauss.phar
+          test -f vendor-prefixed/autoload.php
+          php -r '
+            require "vendor-prefixed/autoload.php";
+            foreach (["Yummy\\Vendor\\Minishlink\\WebPush\\WebPush", "Yummy\\Vendor\\Minishlink\\WebPush\\MessageSentReport", "Yummy\\Vendor\\Minishlink\\WebPush\\Subscription", "Yummy\\Vendor\\GuzzleHttp\\HandlerStack", "Yummy\\Vendor\\GuzzleHttp\\Exception\\RequestException", "Yummy\\Vendor\\GuzzleHttp\\Exception\\ConnectException", "Yummy\\Vendor\\GuzzleHttp\\Promise\\Create", "Yummy\\Vendor\\GuzzleHttp\\Psr7\\Request"] as $c) {
+              if (!class_exists($c)) { fwrite(STDERR, "missing $c\n"); exit(1); }
+            }
+            if (!method_exists("Yummy\\Vendor\\GuzzleHttp\\Psr7\\Utils", "redactUserInfo")) { fwrite(STDERR, "psr7 lacks redactUserInfo\n"); exit(1); }
+            echo "prefixed build OK\n";
+          '
+
       - name: Assemble the plugin
         run: |
           set -euo pipefail
           mkdir -p build/plugin
-          # php/ is the plugin root. vendor/ stays on the server (composer is not run in CI).
-          rsync -a --exclude 'vendor/' multiContactUs/php/ build/plugin/
+          # php/ is the plugin root. The server keeps its own vendor/; vendor-prefixed/ comes from the step above.
+          rsync -a --exclude 'vendor/' --exclude 'composer.lock' multiContactUs/php/ build/plugin/
           cd multiContactUs/js
           npm ci
           CONTACT_US_OUT_DIR="$GITHUB_WORKSPACE/build/plugin/assets" npx vite build

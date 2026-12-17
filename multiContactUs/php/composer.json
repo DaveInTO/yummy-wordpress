@@ -2,5 +2,19 @@
     "require": {
         "minishlink/web-push": "^10.0",
         "aws/aws-sdk-php": "^3.368"
+    },
+    "extra": {
+        "strauss": {
+            "target_directory": "vendor-prefixed",
+            "namespace_prefix": "Yummy\\Vendor\\",
+            "classmap_prefix": "Yummy_Vendor_",
+            "constant_prefix": "YUMMY_VENDOR_",
+            "packages": [
+                "minishlink/web-push"
+            ],
+            "update_call_sites": false,
+            "delete_vendor_packages": false,
+            "delete_vendor_files": false
+        }
     }
 }

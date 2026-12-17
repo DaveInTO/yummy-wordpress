@@ -9,8 +9,6 @@ Author: Dave Minogue
 defined('ABSPATH') || exit;
 
 use Aws\Sns\SnsClient;
-use Minishlink\WebPush\WebPush;
-use Minishlink\WebPush\Subscription;
 
 define('YUMMY_CONTACT_DB_VERSION', '2');
 
@@ -24,9 +22,29 @@ define('YUMMY_CONTACT_MAX_BYTES', 10 * 1024 * 1024); // total attachment size
  * Dependencies (composer vendor/ may be absent on a broken deploy:
  * never let that take the site down)
  * ------------------------------------------------------------------ */
+// vendor-prefixed/ holds web-push, Guzzle and psr7 under the Yummy\Vendor\ namespace (built in CI), so
+// another plugin's older copy of the same library can never be picked up instead of ours. It is
+// optional: when it is absent the plain vendor/ classes are used.
+$yummy_prefixed = __DIR__ . '/vendor-prefixed/autoload.php';
+if (file_exists($yummy_prefixed)) {
+	require_once $yummy_prefixed;
+}
 $yummy_autoload = __DIR__ . '/vendor/autoload.php';
 if (!class_exists('Aws\Sns\SnsClient') && file_exists($yummy_autoload)) {
 	require_once $yummy_autoload;
+}
+
+/**
+ * Resolve a vendored class name: the Yummy\Vendor\ copy when the prefixed build is installed,
+ * otherwise the original name.
+ */
+function yummy_vc($class) {
+	static $cache = [];
+	if (!isset($cache[$class])) {
+		$prefixed = 'Yummy\\Vendor\\' . $class;
+		$cache[$class] = (class_exists($prefixed) || interface_exists($prefixed)) ? $prefixed : $class;
+	}
+	return $cache[$class];
 }
 
 function yummy_contact_sns_available() {
@@ -34,7 +52,7 @@ function yummy_contact_sns_available() {
 }
 
 function yummy_contact_push_available() {
-	return class_exists('Minishlink\WebPush\WebPush');
+	return class_exists(yummy_vc('Minishlink\\WebPush\\WebPush'));
 }
 
 /* ------------------------------------------------------------------
@@ -132,19 +150,22 @@ add_action('rest_api_init', function() {
  * real cause. Wrap those as ConnectException so the true message reaches the log and the alert email.
  */
 function yummy_contact_push_handler() {
-	$stack = \GuzzleHttp\HandlerStack::create();
-	$stack->push(function (callable $handler) {
-		return function ($request, array $options) use ($handler) {
+	$handlerStack = yummy_vc('GuzzleHttp\\HandlerStack');
+	$create       = yummy_vc('GuzzleHttp\\Promise\\Create');
+	$requestEx    = yummy_vc('GuzzleHttp\\Exception\\RequestException');
+	$stack = $handlerStack::create();
+	$stack->push(function (callable $handler) use ($create, $requestEx) {
+		return function ($request, array $options) use ($handler, $create, $requestEx) {
 			try {
 				$promise = $handler($request, $options);
 			} catch (\Throwable $e) {
-				return \GuzzleHttp\Promise\Create::rejectionFor(yummy_contact_wrap_push_error($e, $request));
+				return $create::rejectionFor(yummy_contact_wrap_push_error($e, $request));
 			}
-			return $promise->then(null, function ($reason) use ($request) {
-				if ($reason instanceof \Throwable && !($reason instanceof \GuzzleHttp\Exception\RequestException)) {
+			return $promise->then(null, function ($reason) use ($request, $create, $requestEx) {
+				if ($reason instanceof \Throwable && !($reason instanceof $requestEx)) {
 					$reason = yummy_contact_wrap_push_error($reason, $request);
 				}
-				return \GuzzleHttp\Promise\Create::rejectionFor($reason);
+				return $create::rejectionFor($reason);
 			});
 		};
 	}, 'yummy_wrap_errors');
@@ -152,8 +173,10 @@ function yummy_contact_push_handler() {
 }
 
 function yummy_contact_wrap_push_error(\Throwable $e, $request) {
-	if ($e instanceof \GuzzleHttp\Exception\RequestException) return $e;
-	return new \GuzzleHttp\Exception\ConnectException(
+	$requestEx = yummy_vc('GuzzleHttp\\Exception\\RequestException');
+	if ($e instanceof $requestEx) return $e;
+	$connectEx = yummy_vc('GuzzleHttp\\Exception\\ConnectException');
+	return new $connectEx(
 		get_class($e) . ': ' . $e->getMessage() . ' (' . basename($e->getFile()) . ':' . $e->getLine() . ')',
 		$request,
 		$e
@@ -169,23 +192,28 @@ function yummy_contact_wrap_push_error(\Throwable $e, $request) {
  */
 function yummy_contact_new_web_push(array $auth, array $options = [], $timeout = 30, array $client = []) {
 	if (!class_exists('Yummy_WebPush', false)) {
-		class Yummy_WebPush extends \Minishlink\WebPush\WebPush {
-			protected function createRejectedReport($reason): \Minishlink\WebPush\MessageSentReport {
+		// Aliases so the subclass can extend whichever copy (prefixed or plain) is in use.
+		class_alias(yummy_vc('Minishlink\\WebPush\\WebPush'), 'Yummy_WebPush_Base');
+		class_alias(yummy_vc('Minishlink\\WebPush\\MessageSentReport'), 'Yummy_WebPush_Report');
+		class Yummy_WebPush extends Yummy_WebPush_Base {
+			protected function createRejectedReport($reason): Yummy_WebPush_Report {
 				$response = null;
 				$request = null;
-				if ($reason instanceof \GuzzleHttp\Exception\RequestException) {
+				$requestEx = yummy_vc('GuzzleHttp\\Exception\\RequestException');
+				if ($reason instanceof $requestEx) {
 					$response = $reason->getResponse();
 				}
 				if (is_object($reason) && method_exists($reason, 'getRequest')) {
 					$request = $reason->getRequest();
 				}
 				if (!$request) {
-					$request = new \GuzzleHttp\Psr7\Request('POST', 'https://web-push.invalid/');
+					$requestCls = yummy_vc('GuzzleHttp\\Psr7\\Request');
+					$request = new $requestCls('POST', 'https://web-push.invalid/');
 				}
 				$detail = $reason instanceof \Throwable
 					? get_class($reason) . ': ' . $reason->getMessage() . ' (' . basename($reason->getFile()) . ':' . $reason->getLine() . ')'
 					: 'Unknown web push error: ' . (is_scalar($reason) ? $reason : gettype($reason));
-				return new \Minishlink\WebPush\MessageSentReport($request, $response, false, $detail);
+				return new Yummy_WebPush_Report($request, $response, false, $detail);
 			}
 		}
 	}
@@ -208,10 +236,11 @@ function yummy_send_web_push($title, $body, $url = '') {
 	// Another plugin may have loaded an older guzzlehttp/psr7 first (PHP keeps
 	// the first copy of a class). Guzzle then crashes while building any HTTP
 	// error, so skip push and say exactly which copy is in the way.
-	if (!method_exists('GuzzleHttp\\Psr7\\Utils', 'redactUserInfo')) {
+	$psr7Utils = yummy_vc('GuzzleHttp\\Psr7\\Utils');
+	if (!method_exists($psr7Utils, 'redactUserInfo')) {
 		$file = '';
 		try {
-			$file = (new ReflectionClass('GuzzleHttp\\Psr7\\Utils'))->getFileName();
+			$file = (new ReflectionClass($psr7Utils))->getFileName();
 		} catch (Throwable $e) {
 		}
 		yummy_contact_alert_failure(
@@ -229,9 +258,10 @@ function yummy_send_web_push($title, $body, $url = '') {
 		]
 	], [], 30, ['handler' => yummy_contact_push_handler()]);
 
+	$subscriptionCls = yummy_vc('Minishlink\\WebPush\\Subscription');
 	foreach ($subs as $sub) {
 		$webPush->queueNotification(
-			Subscription::create([
+			$subscriptionCls::create([
 				'endpoint' => $sub->endpoint,
 				'publicKey' => $sub->p256dh,
 				'authToken' => $sub->auth,
